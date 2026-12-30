@@ -8,8 +8,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,11 +35,15 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.CropSquare
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -66,7 +68,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -76,6 +80,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -83,11 +89,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.core.ConnectionState
+import com.example.core.MultiTouchFrame
 import com.example.core.NetworkUtils
 import com.example.core.PointerEventPacket
 import com.example.core.QualityPreset
 import com.example.core.RemoteCommands
 import com.example.core.StreamQualityConfig
+import com.example.core.TouchPoint
+import kotlin.math.abs
 import com.example.data.DeviceEntity
 import com.example.network.DeviceRuntimeState
 import com.example.ui.theme.AmberReconnect
@@ -105,7 +114,22 @@ import com.example.ui.theme.liquidGlass
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
-private data class RippleEcho(val normX: Float, val normY: Float, val createdAt: Long)
+private data class RippleEcho(val normX: Float, val normY: Float, val pointerId: Int, val createdAt: Long)
+
+private data class ActiveFinger(val slot: Int, val normX: Float, val normY: Float)
+
+private val FingerPalette = listOf(
+    Color(0xFF39E8FF),
+    Color(0xFF3BF0B2),
+    Color(0xFFFFC857),
+    Color(0xFF7FA6FF),
+    Color(0xFFFF7A90),
+    Color(0xFFB388FF),
+    Color(0xFF69F0AE),
+    Color(0xFFFFAB40),
+    Color(0xFF40C4FF),
+    Color(0xFFFF80AB)
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -116,6 +140,7 @@ fun DeviceControlScreen(
     onReconnect: () -> Unit,
     onQualityChange: (StreamQualityConfig) -> Unit,
     onPointer: (PointerEventPacket) -> Unit,
+    onMultiTouch: (MultiTouchFrame) -> Unit,
     onCommand: (String, String) -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -130,6 +155,17 @@ fun DeviceControlScreen(
     var showHud by remember { mutableStateOf(true) }
     var quickToast by remember { mutableStateOf<String?>(null) }
     val ripples = remember { mutableStateListOf<RippleEcho>() }
+    val activeFingers = remember { mutableStateMapOf<Long, ActiveFinger>() }
+    var activeTouchCount by remember { mutableIntStateOf(0) }
+    val idLabelPaint = remember {
+        android.graphics.Paint().apply {
+            color = android.graphics.Color.WHITE
+            textAlign = android.graphics.Paint.Align.CENTER
+            textSize = 34f
+            isFakeBoldText = true
+            isAntiAlias = true
+        }
+    }
 
     LaunchedEffect(state.lastClipboardFromNode) {
         if (state.lastClipboardFromNode.isNotBlank()) {
@@ -164,38 +200,89 @@ fun DeviceControlScreen(
             .fillMaxSize()
             .background(DeepOceanBg)
     ) {
-        // Live Low-Latency Viewport (renders Full HD with FilterQuality.High for zero blur)
+        // Live Low-Latency Viewport with Zero-Delay 10-Finger Binary Multi-Touch (No AccessibilityService)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(device.id) {
-                    detectTapGestures(
-                        onTap = { offset ->
-                            val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                            val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                            ripples.add(RippleEcho(nx, ny, System.currentTimeMillis()))
-                            onPointer(PointerEventPacket(action = 3, normX = nx, normY = ny))
-                        },
-                        onDoubleTap = { showHud = !showHud }
-                    )
-                }
-                .pointerInput(device.id) {
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                            val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                            onPointer(PointerEventPacket(action = 0, normX = nx, normY = ny))
-                        },
-                        onDrag = { change, _ ->
-                            val nx = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                            val ny = (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                            ripples.add(RippleEcho(nx, ny, System.currentTimeMillis()))
-                            onPointer(PointerEventPacket(action = 1, normX = nx, normY = ny))
-                        },
-                        onDragEnd = {
-                            onPointer(PointerEventPacket(action = 2, normX = 0.5f, normY = 0.5f))
+                    val slotMap = LinkedHashMap<Long, Int>()
+                    val lastPos = HashMap<Long, Pair<Float, Float>>()
+
+                    fun allocSlot(rawId: Long): Int {
+                        slotMap[rawId]?.let { return it }
+                        val used = slotMap.values.toSet()
+                        val slot = (0 until 10).firstOrNull { it !in used } ?: (rawId.toInt() and 0x0F)
+                        slotMap[rawId] = slot
+                        return slot
+                    }
+
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val w = size.width.coerceAtLeast(1).toFloat()
+                            val h = size.height.coerceAtLeast(1).toFloat()
+                            val now = System.currentTimeMillis()
+                            val points = ArrayList<TouchPoint>(event.changes.size.coerceAtMost(10))
+
+                            for (change in event.changes) {
+                                if (points.size >= 10) break
+                                val rawId = change.id.value
+                                val nx = (change.position.x / w).coerceIn(0f, 1f)
+                                val ny = (change.position.y / h).coerceIn(0f, 1f)
+
+                                val action = when {
+                                    event.type == PointerEventType.Press && !change.previousPressed && change.pressed -> 0
+                                    !change.previousPressed && change.pressed -> 0
+                                    change.previousPressed && !change.pressed -> 2
+                                    !change.pressed -> 3
+                                    else -> 1
+                                }
+
+                                if (action == 1) {
+                                    val prev = lastPos[rawId]
+                                    if (prev != null && abs(prev.first - nx) < 0.0015f && abs(prev.second - ny) < 0.0015f) {
+                                        continue
+                                    }
+                                }
+
+                                val slot = allocSlot(rawId)
+                                if (action == 0 || action == 1) {
+                                    lastPos[rawId] = nx to ny
+                                    activeFingers[rawId] = ActiveFinger(slot = slot, normX = nx, normY = ny)
+                                    if (action == 0) {
+                                        ripples.add(RippleEcho(nx, ny, slot, now))
+                                    } else if (ripples.size < 24) {
+                                        ripples.add(RippleEcho(nx, ny, slot, now))
+                                    }
+                                } else {
+                                    slotMap.remove(rawId)
+                                    lastPos.remove(rawId)
+                                    activeFingers.remove(rawId)
+                                    ripples.add(RippleEcho(nx, ny, slot, now))
+                                }
+
+                                points.add(
+                                    TouchPoint(
+                                        pointerId = slot,
+                                        action = action,
+                                        normX = nx,
+                                        normY = ny
+                                    )
+                                )
+                                change.consume()
+                            }
+
+                            activeTouchCount = activeFingers.size
+                            if (points.isNotEmpty()) {
+                                onMultiTouch(
+                                    MultiTouchFrame(
+                                        points = points,
+                                        clientTimestampMs = now
+                                    )
+                                )
+                            }
                         }
-                    )
+                    }
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -251,18 +338,41 @@ fun DeviceControlScreen(
                 }
             }
 
-            // Liquid water ripple feedback overlay for sent pointer events
+            // Multi-touch contact dots, numeric finger IDs & liquid ripple trails
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val now = System.currentTimeMillis()
                 ripples.forEach { echo ->
                     val progress = ((now - echo.createdAt) / 650f).coerceIn(0f, 1f)
+                    val color = FingerPalette[echo.pointerId.mod(FingerPalette.size)]
                     val cx = echo.normX * size.width
                     val cy = echo.normY * size.height
                     drawCircle(
-                        color = LiquidCyan.copy(alpha = (1f - progress) * 0.85f),
-                        radius = 12f + progress * 56f,
+                        color = color.copy(alpha = (1f - progress) * 0.75f),
+                        radius = 12f + progress * 52f,
                         center = Offset(cx, cy),
                         style = Stroke(width = 3f)
+                    )
+                }
+                activeFingers.values.forEach { f ->
+                    val color = FingerPalette[f.slot.mod(FingerPalette.size)]
+                    val cx = f.normX * size.width
+                    val cy = f.normY * size.height
+                    drawCircle(
+                        color = color.copy(alpha = 0.28f),
+                        radius = 48f,
+                        center = Offset(cx, cy)
+                    )
+                    drawCircle(
+                        color = color,
+                        radius = 30f,
+                        center = Offset(cx, cy),
+                        style = Stroke(width = 4.5f)
+                    )
+                    drawContext.canvas.nativeCanvas.drawText(
+                        "${f.slot + 1}",
+                        cx,
+                        cy + 12f,
+                        idLabelPaint
                     )
                 }
             }
@@ -292,13 +402,29 @@ fun DeviceControlScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         GlassStatusDot(color = statusColor, pulsing = state.connectionState == ConnectionState.ONLINE, modifier = Modifier.size(9.dp))
                         Text(device.name, style = MaterialTheme.typography.titleSmall, color = TextPrimary, maxLines = 1)
+                        if (state.encrypted) {
+                            Icon(
+                                Icons.Rounded.Lock,
+                                contentDescription = "Mã hóa AES-256-GCM",
+                                tint = EmeraldOnline,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                     }
                     val mbps = if (state.throughputKbps > 0) "%.1f Mbps".format(state.throughputKbps / 1000f) else "0.0 Mbps"
                     val res = if (state.frameWidth > 0) "${state.frameWidth}×${state.frameHeight}" else state.activeQuality.resolutionBadge
+                    val secTag = if (state.encrypted) " • AES-256" else ""
                     Text(
-                        text = "$res • ${state.actualFps} FPS • ${state.rttMs}ms • $mbps",
+                        text = "$res • ${state.actualFps} FPS • ${state.rttMs}ms • $mbps$secTag",
                         style = MaterialTheme.typography.labelSmall,
                         color = LiquidCyan
+                    )
+                }
+                if (activeTouchCount > 0) {
+                    GlassPillBadge(
+                        text = "$activeTouchCount ngón",
+                        accent = EmeraldOnline,
+                        modifier = Modifier.padding(end = 4.dp)
                     )
                 }
                 GlassPillBadge(
@@ -306,11 +432,44 @@ fun DeviceControlScreen(
                     accent = LiquidCyan,
                     modifier = Modifier
                         .clickable { showQualitySheet = true }
-                        .padding(end = 4.dp)
+                        .padding(end = 2.dp)
                 )
                 IconButton(onClick = { showQualitySheet = true }, modifier = Modifier.testTag("open_quality_sheet_button")) {
                     Icon(Icons.Rounded.Tune, contentDescription = "Chỉnh chất lượng", tint = LiquidCyan)
                 }
+                IconButton(onClick = { showHud = false }, modifier = Modifier.testTag("hide_hud_button")) {
+                    Icon(Icons.Rounded.VisibilityOff, contentDescription = "Ẩn thanh điều khiển khi chơi game", tint = TextSecondary)
+                }
+            }
+        }
+
+        // Subtle floating restore pill when HUD is hidden for uninterrupted gaming
+        AnimatedVisibility(
+            visible = !showHud,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .liquidGlass(RoundedCornerShape(18.dp), alphaFill = 0.28f, highlighted = true)
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .clickable { showHud = true }
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("show_hud_button")
+            ) {
+                Icon(Icons.Rounded.TouchApp, contentDescription = null, tint = EmeraldOnline, modifier = Modifier.size(16.dp))
+                Text(
+                    if (activeTouchCount > 0) "$activeTouchCount ngón" else "Hiện HUD",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextPrimary
+                )
+                Icon(Icons.Rounded.Visibility, contentDescription = "Hiện thanh điều khiển", tint = LiquidCyan, modifier = Modifier.size(16.dp))
             }
         }
 

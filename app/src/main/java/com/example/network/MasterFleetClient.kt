@@ -60,7 +60,8 @@ data class DeviceRuntimeState(
     val activeQuality: StreamQualityConfig = StreamQualityConfig(),
     val lastAckMessage: String = "",
     val lastError: String = "",
-    val lastClipboardFromNode: String = ""
+    val lastClipboardFromNode: String = "",
+    val encrypted: Boolean = false
 )
 
 /**
@@ -95,7 +96,8 @@ class MasterFleetClient(
 
     private class SessionHandle(
         val socket: Socket,
-        val out: DataOutputStream
+        val out: DataOutputStream,
+        val crypto: com.example.core.SessionCrypto?
     )
 
     init {
@@ -208,10 +210,12 @@ class MasterFleetClient(
                     val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 32 * 1024))
                     val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 16 * 1024))
 
-                    // Authenticate with SHA-256 PIN token
+                    // Authenticate with SHA-256 PIN token + ephemeral clientNonce for AES-256-GCM
+                    val clientNonce = com.example.core.SessionCrypto.generateNonceHex()
                     val authJson = JSONObject().apply {
                         put("pinHash", TokenSigner.hashPin(latestDevice.pin))
                         put("masterName", Build.MODEL.take(18))
+                        put("clientNonce", clientNonce)
                     }
                     BinaryWireCodec.writeJson(out, ProtocolConstants.PKT_AUTH_REQ, authJson)
 
@@ -230,7 +234,14 @@ class MasterFleetClient(
                         throw IllegalStateException("Phản hồi xác thực không hợp lệ")
                     }
 
-                    val handle = SessionHandle(socket, out)
+                    val okJson = JSONObject(String(reply.payload, Charsets.UTF_8))
+                    val serverNonce = okJson.optString("serverNonce", "")
+                    val crypto = if (serverNonce.isNotBlank()) {
+                        val key = com.example.core.SessionCrypto.deriveSessionKey(latestDevice.pin, clientNonce, serverNonce)
+                        com.example.core.SessionCrypto(key, isServer = false)
+                    } else null
+
+                    val handle = SessionHandle(socket, out, crypto)
                     activeSockets[device.id] = handle
                     attempt = 0
 
@@ -239,14 +250,20 @@ class MasterFleetClient(
                             connectionState = ConnectionState.ONLINE,
                             reconnectAttempt = 0,
                             nextRetryInSec = 0,
-                            lastError = ""
+                            lastError = "",
+                            encrypted = crypto != null
                         )
                     }
                     repository.touchLastSeen(latestDevice.id, System.currentTimeMillis())
-                    repository.log(latestDevice.name, "NET", "Đã kết nối trực tiếp (${latestDevice.host}:${latestDevice.port})")
+                    repository.log(
+                        latestDevice.name,
+                        "SEC",
+                        if (crypto != null) "Kết nối mã hóa AES-256-GCM (${latestDevice.host}:${latestDevice.port})"
+                        else "Đã kết nối trực tiếp (${latestDevice.host}:${latestDevice.port})"
+                    )
 
-                    // Push desired quality configuration immediately
-                    BinaryWireCodec.writeJson(out, ProtocolConstants.PKT_QUALITY_CFG, BinaryWireCodec.qualityToJson(abr.current()))
+                    // Push desired quality configuration immediately (encrypted)
+                    BinaryWireCodec.writeJson(out, ProtocolConstants.PKT_QUALITY_CFG, BinaryWireCodec.qualityToJson(abr.current()), crypto)
 
                     // Ping heartbeat & RTT probe loop
                     var pendingPingSentAt = 0L
@@ -256,7 +273,7 @@ class MasterFleetClient(
                             pendingPingSentAt = now
                             val tsBytes = ByteBuffer.allocate(8).putLong(now).array()
                             try {
-                                BinaryWireCodec.writePacket(out, ProtocolConstants.PKT_PING, tsBytes)
+                                BinaryWireCodec.writePacket(out, ProtocolConstants.PKT_PING, tsBytes, crypto)
                             } catch (_: Exception) {
                                 break
                             }
@@ -270,7 +287,7 @@ class MasterFleetClient(
                     var droppedFrames = 0
 
                     while (isActive && !socket.isClosed) {
-                        val packet = BinaryWireCodec.readPacket(input)
+                        val packet = BinaryWireCodec.readPacket(input, crypto)
                         when (packet.type) {
                             ProtocolConstants.PKT_PONG -> {
                                 val sentAt = if (packet.payload.size == 8) {
@@ -291,7 +308,8 @@ class MasterFleetClient(
                                     BinaryWireCodec.writeJson(
                                         out,
                                         ProtocolConstants.PKT_QUALITY_CFG,
-                                        BinaryWireCodec.qualityToJson(adapted)
+                                        BinaryWireCodec.qualityToJson(adapted),
+                                        crypto
                                     )
                                     repository.log(
                                         latestDevice.name,
@@ -417,7 +435,8 @@ class MasterFleetClient(
                 BinaryWireCodec.writeJson(
                     handle.out,
                     ProtocolConstants.PKT_QUALITY_CFG,
-                    BinaryWireCodec.qualityToJson(config)
+                    BinaryWireCodec.qualityToJson(config),
+                    handle.crypto
                 )
                 deviceMap[deviceId]?.let {
                     repository.updatePreset(deviceId, config.preset.id)
@@ -437,7 +456,21 @@ class MasterFleetClient(
                     put("x", event.normX.toDouble())
                     put("y", event.normY.toDouble())
                 }
-                BinaryWireCodec.writeJson(handle.out, ProtocolConstants.PKT_POINTER, j)
+                BinaryWireCodec.writeJson(handle.out, ProtocolConstants.PKT_POINTER, j, handle.crypto)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Zero-reflection ultra-low-latency binary multi-touch sender (up to 10 simultaneous fingers).
+     */
+    fun sendMultiTouch(deviceId: Long, frame: com.example.core.MultiTouchFrame) {
+        scope.launch(Dispatchers.IO) {
+            val handle = activeSockets[deviceId] ?: return@launch
+            try {
+                val raw = BinaryWireCodec.encodeMultiTouch(frame)
+                BinaryWireCodec.writePacket(handle.out, ProtocolConstants.PKT_MULTITOUCH, raw, handle.crypto)
             } catch (_: Exception) {
             }
         }
@@ -457,7 +490,7 @@ class MasterFleetClient(
                     put("arg", arg)
                     put("pinHash", TokenSigner.hashPin(device.pin))
                 }
-                BinaryWireCodec.writeJson(handle.out, ProtocolConstants.PKT_COMMAND, j)
+                BinaryWireCodec.writeJson(handle.out, ProtocolConstants.PKT_COMMAND, j, handle.crypto)
             } catch (e: Exception) {
                 repository.log(device.name, "CMD", "Lỗi gửi lệnh $cmd: ${e.message}", isWarning = true)
             }

@@ -81,7 +81,8 @@ class NodeKeepAliveService : Service() {
     private class ClientSession(
         val socket: Socket,
         val out: DataOutputStream,
-        val remoteIp: String
+        val remoteIp: String,
+        val crypto: com.example.core.SessionCrypto?
     )
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -116,6 +117,7 @@ class NodeKeepAliveService : Service() {
             currentName = intent?.getStringExtra(EXTRA_NAME) ?: prefs.nodeName
             currentPort = intent?.getIntExtra(EXTRA_PORT, prefs.nodePort) ?: prefs.nodePort
 
+            val sec = com.example.core.SecurityGuard.inspect(this@NodeKeepAliveService)
             NodeRuntimeState.updateStatus {
                 it.copy(
                     serviceRunning = true,
@@ -123,10 +125,12 @@ class NodeKeepAliveService : Service() {
                     localIp = NetworkUtils.getLocalIpv4(),
                     nodeName = currentName,
                     pairingPin = currentPin,
-                    keepScreenOn = prefs.keepScreenOnNodeB
+                    keepScreenOn = prefs.keepScreenOnNodeB,
+                    securitySummary = sec.summaryVi
                 )
             }
 
+            CrashWatchdog.schedulePeriodicWatchdog(applicationContext)
             startForegroundSafely(buildNotification(connectedText = null))
             startWatchdogs()
         }
@@ -289,11 +293,22 @@ class NodeKeepAliveService : Service() {
             }
 
             val masterName = authJson.optString("masterName", "Máy A")
-            val newSession = ClientSession(socket, out, remoteIp)
+            val clientNonce = authJson.optString("clientNonce", "")
+            val serverNonce = if (clientNonce.isNotBlank()) com.example.core.SessionCrypto.generateNonceHex() else ""
+            val crypto = if (clientNonce.isNotBlank()) {
+                val key = com.example.core.SessionCrypto.deriveSessionKey(currentPin, clientNonce, serverNonce)
+                com.example.core.SessionCrypto(key, isServer = true)
+            } else null
+
+            val newSession = ClientSession(socket, out, remoteIp, crypto)
             session = newSession
             activeClients.add(newSession)
-            refreshConnectedStatus("Đã kết nối bảo mật với $masterName ($remoteIp)")
+            refreshConnectedStatus(
+                if (crypto != null) "AES-256-GCM • Kết nối với $masterName ($remoteIp)"
+                else "Đã kết nối bảo mật với $masterName ($remoteIp)"
+            )
 
+            // AUTH_OK travels plaintext so Master A receives serverNonce before switching to AES-256-GCM
             BinaryWireCodec.writeJson(
                 out,
                 ProtocolConstants.PKT_AUTH_OK,
@@ -302,18 +317,22 @@ class NodeKeepAliveService : Service() {
                     put("port", currentPort)
                     put("screenSharingActive", NodeRuntimeState.status.value.screenSharingActive)
                     put("quality", BinaryWireCodec.qualityToJson(NodeRuntimeState.status.value.qualityConfig))
+                    if (serverNonce.isNotBlank()) {
+                        put("serverNonce", serverNonce)
+                        put("cipher", "AES-256-GCM")
+                    }
                 }
             )
 
-            // Push initial telemetry right away
+            // Push initial telemetry right away (encrypted if crypto active)
             sendTelemetryTo(newSession)
 
-            // 2. Main packet loop
+            // 2. Main encrypted packet loop (strict anti-replay via monotonic GCM IV)
             while (serviceScope.isActive && !socket.isClosed && !remoteShutdownRequested) {
-                val packet = BinaryWireCodec.readPacket(input)
+                val packet = BinaryWireCodec.readPacket(input, crypto)
                 when (packet.type) {
                     ProtocolConstants.PKT_PING -> {
-                        BinaryWireCodec.writePacket(out, ProtocolConstants.PKT_PONG, packet.payload)
+                        BinaryWireCodec.writePacket(out, ProtocolConstants.PKT_PONG, packet.payload, crypto)
                     }
 
                     ProtocolConstants.PKT_QUALITY_CFG -> {
@@ -323,6 +342,7 @@ class NodeKeepAliveService : Service() {
                         NodeRuntimeState.updateStatus {
                             it.copy(
                                 qualityConfig = cfg,
+                                gameSafeModeActive = false,
                                 lastCommandNote = "Đã áp dụng ${cfg.resolutionBadge} • ${cfg.targetFps} FPS • Q${cfg.jpegQuality}"
                             )
                         }
@@ -332,7 +352,8 @@ class NodeKeepAliveService : Service() {
                             JSONObject()
                                 .put("cmd", "QUALITY_CFG")
                                 .put("ok", true)
-                                .put("message", "Đã đổi cấu hình ${cfg.resolutionBadge}/${cfg.targetFps}fps")
+                                .put("message", "Đã đổi cấu hình ${cfg.resolutionBadge}/${cfg.targetFps}fps"),
+                            crypto
                         )
                     }
 
@@ -348,13 +369,25 @@ class NodeKeepAliveService : Service() {
                         NodeRuntimeState.updateStatus { it.copy(lastPointerNote = lastFrameNote) }
                     }
 
+                    ProtocolConstants.PKT_MULTITOUCH -> {
+                        val frame = BinaryWireCodec.decodeMultiTouch(packet.payload)
+                        if (frame != null) {
+                            NodeRuntimeState.emitMultiTouch(frame)
+                            val activeCount = frame.points.count { it.action == 0 || it.action == 1 }
+                            lastFrameNote = if (activeCount > 0) "$activeCount ngón" else "0 ngón"
+                            NodeRuntimeState.updateStatus {
+                                it.copy(activeTouchCount = activeCount, lastPointerNote = lastFrameNote)
+                            }
+                        }
+                    }
+
                     ProtocolConstants.PKT_COMMAND -> {
                         val j = JSONObject(String(packet.payload, Charsets.UTF_8))
                         val cmd = j.optString("cmd", "")
                         val arg = j.optString("arg", "")
                         val pinVerify = j.optString("pinHash", "")
                         val ack = executeAuthorizedCommand(cmd, arg, pinVerify)
-                        BinaryWireCodec.writeJson(out, ProtocolConstants.PKT_CMD_ACK, ack)
+                        BinaryWireCodec.writeJson(out, ProtocolConstants.PKT_CMD_ACK, ack, crypto)
                     }
                 }
             }
@@ -650,7 +683,7 @@ class NodeKeepAliveService : Service() {
                 val json = BinaryWireCodec.telemetryToJson(t).toString().toByteArray(Charsets.UTF_8)
                 for (session in activeClients) {
                     try {
-                        BinaryWireCodec.writePacket(session.out, ProtocolConstants.PKT_TELEMETRY, json)
+                        BinaryWireCodec.writePacket(session.out, ProtocolConstants.PKT_TELEMETRY, json, session.crypto)
                     } catch (_: Exception) {
                     }
                 }
@@ -670,7 +703,7 @@ class NodeKeepAliveService : Service() {
             }.array()
             for (session in activeClients) {
                 try {
-                    BinaryWireCodec.writePacket(session.out, ProtocolConstants.PKT_FRAME, payload)
+                    BinaryWireCodec.writePacket(session.out, ProtocolConstants.PKT_FRAME, payload, session.crypto)
                 } catch (_: Exception) {
                     // Dead socket will be cleaned up by its reader loop
                 }
@@ -681,7 +714,7 @@ class NodeKeepAliveService : Service() {
     private fun sendTelemetryTo(session: ClientSession) {
         try {
             val json = BinaryWireCodec.telemetryToJson(NodeRuntimeState.status.value.lastTelemetry)
-            BinaryWireCodec.writeJson(session.out, ProtocolConstants.PKT_TELEMETRY, json)
+            BinaryWireCodec.writeJson(session.out, ProtocolConstants.PKT_TELEMETRY, json, session.crypto)
         } catch (_: Exception) {
         }
     }
@@ -789,9 +822,31 @@ class NodeKeepAliveService : Service() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Game Safe Mode: protect RAM under heavy gaming load so Android keeps BOTH the game and Node B alive!
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            NodeRuntimeState.updateStatus { st ->
+                val cur = st.qualityConfig
+                val safeCfg = if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+                    cur.copy(maxLongEdge = 854, targetFps = 12, jpegQuality = 55, sharpenHd = false)
+                } else {
+                    cur.copy(maxLongEdge = cur.maxLongEdge.coerceAtMost(1280), targetFps = cur.targetFps.coerceAtMost(20))
+                }
+                st.copy(
+                    qualityConfig = safeCfg,
+                    gameSafeModeActive = true,
+                    lastCommandNote = "Chế độ bảo vệ RAM khi treo game đang bật"
+                )
+            }
+        }
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Keep running 24/7 unless Master A explicitly authorized shutdown
         if (!remoteShutdownRequested) {
+            CrashWatchdog.scheduleImmediateRestart(applicationContext, delayMs = 800L)
             val restartIntent = Intent(applicationContext, NodeKeepAliveService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(restartIntent)
@@ -803,6 +858,7 @@ class NodeKeepAliveService : Service() {
     }
 
     private fun stopSelfCleanly() {
+        CrashWatchdog.cancelWatchdog(applicationContext)
         activeClients.forEach { try { it.socket.close() } catch (_: Exception) {} }
         activeClients.clear()
         try { serverSocket?.close() } catch (_: Exception) {}

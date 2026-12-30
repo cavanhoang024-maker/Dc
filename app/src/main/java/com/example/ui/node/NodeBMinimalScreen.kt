@@ -9,6 +9,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -43,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -50,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -57,6 +61,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.core.MultiTouchFrame
 import com.example.core.NetworkUtils
 import com.example.core.PointerEventPacket
 import com.example.service.NodeStatusSnapshot
@@ -74,17 +79,34 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 
-private data class LiveEcho(val normX: Float, val normY: Float, val createdAt: Long)
+private data class LiveEcho(val normX: Float, val normY: Float, val pointerId: Int, val createdAt: Long)
+
+private data class RemoteFinger(val pointerId: Int, val normX: Float, val normY: Float, val lastSeenMs: Long)
+
+private val RemoteFingerPalette = listOf(
+    Color(0xFF39E8FF),
+    Color(0xFF3BF0B2),
+    Color(0xFFFFC857),
+    Color(0xFF7FA6FF),
+    Color(0xFFFF7A90),
+    Color(0xFFB388FF),
+    Color(0xFF69F0AE),
+    Color(0xFFFFAB40),
+    Color(0xFF40C4FF),
+    Color(0xFFFF80AB)
+)
 
 /**
  * Ultra-minimal, distraction-free locked interface for Device B.
  * Intentionally has ZERO Stop / Exit / Switch-Role buttons.
- * Only an authenticated Master A (verified via SHA-256 PIN challenge) can stop or unlock B.
+ * Only an authenticated Master A (verified via SHA-256 PIN challenge + AES-256-GCM) can stop or unlock B.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NodeBMinimalScreen(
     status: NodeStatusSnapshot,
     pointerEvents: SharedFlow<PointerEventPacket>,
+    multiTouchEvents: SharedFlow<MultiTouchFrame>,
     onRequestScreenCapture: () -> Unit,
     onRequestScreenPinning: () -> Unit
 ) {
@@ -95,6 +117,16 @@ fun NodeBMinimalScreen(
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val echoes = remember { mutableStateListOf<LiveEcho>() }
+    val remoteFingers = remember { mutableStateMapOf<Int, RemoteFinger>() }
+    val fingerTextPaint = remember {
+        android.graphics.Paint().apply {
+            color = android.graphics.Color.WHITE
+            textAlign = android.graphics.Paint.Align.CENTER
+            textSize = 36f
+            isFakeBoldText = true
+            isAntiAlias = true
+        }
+    }
 
     // Keep screen awake whenever requested by Master A
     DisposableEffect(status.keepScreenOn) {
@@ -112,7 +144,24 @@ fun NodeBMinimalScreen(
 
     LaunchedEffect(pointerEvents) {
         pointerEvents.collect { evt ->
-            echoes.add(LiveEcho(evt.normX, evt.normY, System.currentTimeMillis()))
+            echoes.add(LiveEcho(evt.normX, evt.normY, 0, System.currentTimeMillis()))
+        }
+    }
+
+    LaunchedEffect(multiTouchEvents) {
+        multiTouchEvents.collect { frame ->
+            val now = System.currentTimeMillis()
+            frame.points.forEach { pt ->
+                if (pt.action == 0 || pt.action == 1) {
+                    remoteFingers[pt.pointerId] = RemoteFinger(pt.pointerId, pt.normX, pt.normY, now)
+                    if (echoes.size < 32) {
+                        echoes.add(LiveEcho(pt.normX, pt.normY, pt.pointerId, now))
+                    }
+                } else {
+                    remoteFingers.remove(pt.pointerId)
+                    echoes.add(LiveEcho(pt.normX, pt.normY, pt.pointerId, now))
+                }
+            }
         }
     }
 
@@ -120,6 +169,8 @@ fun NodeBMinimalScreen(
         while (true) {
             val now = System.currentTimeMillis()
             echoes.removeAll { now - it.createdAt > 700L }
+            val staleKeys = remoteFingers.filter { now - it.value.lastSeenMs > 2500L }.keys.toList()
+            staleKeys.forEach { remoteFingers.remove(it) }
             delay(120L)
         }
     }
@@ -133,18 +184,41 @@ fun NodeBMinimalScreen(
             .fillMaxSize()
             .background(DeepOceanBg)
     ) {
-        // Real-time visual echo of touch/pointer packets sent by Master A
+        // Real-time visual echo of 10-finger binary multi-touch packets sent by Master A
         Canvas(modifier = Modifier.fillMaxSize()) {
             val now = System.currentTimeMillis()
             echoes.forEach { e ->
                 val p = ((now - e.createdAt) / 700f).coerceIn(0f, 1f)
+                val color = RemoteFingerPalette[e.pointerId.mod(RemoteFingerPalette.size)]
                 val cx = e.normX * size.width
                 val cy = e.normY * size.height
                 drawCircle(
-                    color = LiquidCyan.copy(alpha = (1f - p) * 0.8f),
-                    radius = 16f + p * 72f,
+                    color = color.copy(alpha = (1f - p) * 0.78f),
+                    radius = 16f + p * 68f,
                     center = Offset(cx, cy),
                     style = Stroke(width = 3f)
+                )
+            }
+            remoteFingers.values.forEach { f ->
+                val color = RemoteFingerPalette[f.pointerId.mod(RemoteFingerPalette.size)]
+                val cx = f.normX * size.width
+                val cy = f.normY * size.height
+                drawCircle(
+                    color = color.copy(alpha = 0.28f),
+                    radius = 52f,
+                    center = Offset(cx, cy)
+                )
+                drawCircle(
+                    color = color,
+                    radius = 32f,
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 4.5f)
+                )
+                drawContext.canvas.nativeCanvas.drawText(
+                    "${f.pointerId + 1}",
+                    cx,
+                    cy + 13f,
+                    fingerTextPaint
                 )
             }
         }
@@ -241,6 +315,22 @@ fun NodeBMinimalScreen(
                             Spacer(Modifier.width(4.dp))
                             Text("Sao chép", color = LiquidCyan)
                         }
+                    }
+                }
+
+                // Security & Game Safe Mode Badges
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    GlassPillBadge(text = status.securitySummary, accent = EmeraldOnline)
+                    if (status.gameSafeModeActive) {
+                        GlassPillBadge(text = "Game Safe Mode", accent = AmberReconnect)
+                    }
+                    if (status.activeTouchCount > 0 || remoteFingers.isNotEmpty()) {
+                        val count = maxOf(status.activeTouchCount, remoteFingers.size)
+                        GlassPillBadge(text = "$count ngón", accent = LiquidCyan)
                     }
                 }
 

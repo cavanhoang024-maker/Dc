@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.HydroLinkApp
 import com.example.core.DeviceRole
 import com.example.core.DiscoveredNode
+import com.example.core.MultiTouchFrame
 import com.example.core.PointerEventPacket
 import com.example.core.ProtocolConstants
 import com.example.core.QualityPreset
@@ -59,6 +60,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isScanningLan: StateFlow<Boolean> = fleet.isScanningLan
     val nodeStatus: StateFlow<NodeStatusSnapshot> = NodeRuntimeState.status
     val nodePointerEvents = NodeRuntimeState.pointerEvents
+    val nodeMultiTouchEvents = NodeRuntimeState.multiTouchEvents
 
     private val _selectedControlDeviceId = MutableStateFlow<Long?>(null)
     val selectedControlDeviceId: StateFlow<Long?> = _selectedControlDeviceId.asStateFlow()
@@ -247,6 +249,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendPointer(deviceId: Long, event: PointerEventPacket) {
         fleet.sendPointer(deviceId, event)
+    }
+
+    fun sendMultiTouch(deviceId: Long, frame: MultiTouchFrame) {
+        fleet.sendMultiTouch(deviceId, frame)
     }
 
     fun sendCommand(deviceId: Long, cmd: String, arg: String = "") {

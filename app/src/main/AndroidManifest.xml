@@ -75,6 +75,12 @@
             android:enabled="true"
             android:exported="false" />
 
+        <!-- 5-minute AlarmManager watchdog & crash recovery receiver (no root / no Shizuku) -->
+        <receiver
+            android:name=".service.WatchdogReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
     </application>
 
 </manifest>

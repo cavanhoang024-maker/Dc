@@ -702,6 +702,12 @@ private fun DeviceFleetCard(
                 text = "${state.activeQuality.resolutionBadge} • ${if (state.actualFps > 0) state.actualFps else state.activeQuality.targetFps}fps",
                 accent = LiquidCyan
             )
+            if (state.encrypted) {
+                MetricChip(
+                    text = "AES-256",
+                    accent = EmeraldOnline
+                )
+            }
             if (state.telemetry.batteryPercent >= 0) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,

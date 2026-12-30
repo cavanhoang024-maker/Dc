@@ -1,6 +1,7 @@
 package com.example.service
 
 import com.example.core.DeviceTelemetry
+import com.example.core.MultiTouchFrame
 import com.example.core.PointerEventPacket
 import com.example.core.ProtocolConstants
 import com.example.core.StreamQualityConfig
@@ -41,7 +42,10 @@ data class NodeStatusSnapshot(
     val pendingUpdate: com.example.core.RemoteUpdateInfo? = null,
     val updateInProgress: Boolean = false,
     val updateProgressPercent: Int = 0,
-    val updateStageNote: String = ""
+    val updateStageNote: String = "",
+    val activeTouchCount: Int = 0,
+    val gameSafeModeActive: Boolean = false,
+    val securitySummary: String = "AES-256-GCM • Chống phát lại • A > B"
 )
 
 /**
@@ -61,10 +65,17 @@ object NodeRuntimeState {
 
     private val _pointerEvents = MutableSharedFlow<PointerEventPacket>(
         replay = 0,
-        extraBufferCapacity = 16,
+        extraBufferCapacity = 32,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     val pointerEvents: SharedFlow<PointerEventPacket> = _pointerEvents.asSharedFlow()
+
+    private val _multiTouchEvents = MutableSharedFlow<MultiTouchFrame>(
+        replay = 0,
+        extraBufferCapacity = 48,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val multiTouchEvents: SharedFlow<MultiTouchFrame> = _multiTouchEvents.asSharedFlow()
 
     private val _stopStreamRequests = MutableSharedFlow<Unit>(
         replay = 0,
@@ -83,6 +94,10 @@ object NodeRuntimeState {
 
     fun emitPointer(event: PointerEventPacket) {
         _pointerEvents.tryEmit(event)
+    }
+
+    fun emitMultiTouch(frame: MultiTouchFrame) {
+        _multiTouchEvents.tryEmit(frame)
     }
 
     fun requestStopScreenStream() {

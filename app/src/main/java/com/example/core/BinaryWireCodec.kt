@@ -16,23 +16,34 @@ data class WirePacket(
  */
 object BinaryWireCodec {
 
-    fun writePacket(out: DataOutputStream, type: Byte, payload: ByteArray) {
+    fun writePacket(
+        out: DataOutputStream,
+        type: Byte,
+        payload: ByteArray,
+        crypto: SessionCrypto? = null
+    ) {
+        val wirePayload = if (crypto != null && payload.isNotEmpty()) crypto.encrypt(payload) else payload
         synchronized(out) {
             out.writeInt(ProtocolConstants.MAGIC)
             out.writeByte(type.toInt())
-            out.writeInt(payload.size)
-            if (payload.isNotEmpty()) {
-                out.write(payload)
+            out.writeInt(wirePayload.size)
+            if (wirePayload.isNotEmpty()) {
+                out.write(wirePayload)
             }
             out.flush()
         }
     }
 
-    fun writeJson(out: DataOutputStream, type: Byte, json: JSONObject) {
-        writePacket(out, type, json.toString().toByteArray(Charsets.UTF_8))
+    fun writeJson(
+        out: DataOutputStream,
+        type: Byte,
+        json: JSONObject,
+        crypto: SessionCrypto? = null
+    ) {
+        writePacket(out, type, json.toString().toByteArray(Charsets.UTF_8), crypto)
     }
 
-    fun readPacket(input: DataInputStream): WirePacket {
+    fun readPacket(input: DataInputStream, crypto: SessionCrypto? = null): WirePacket {
         val magic = input.readInt()
         if (magic != ProtocolConstants.MAGIC) {
             throw IOException("Invalid frame magic: 0x${magic.toString(16)}")
@@ -46,7 +57,44 @@ object BinaryWireCodec {
         if (length > 0) {
             input.readFully(payload)
         }
-        return WirePacket(type, payload)
+        val plain = if (crypto != null && payload.isNotEmpty()) crypto.decrypt(payload) else payload
+        return WirePacket(type, plain)
+    }
+
+    /**
+     * Zero-reflection ultra-compact binary multi-touch payload:
+     * [1B count] [8B timestamp] [count * (1B pointerId, 1B action, 4B float x, 4B float y)]
+     */
+    fun encodeMultiTouch(frame: MultiTouchFrame): ByteArray {
+        val count = frame.points.size.coerceIn(0, 10)
+        val bb = java.nio.ByteBuffer.allocate(9 + count * 10)
+        bb.put(count.toByte())
+        bb.putLong(frame.clientTimestampMs)
+        for (i in 0 until count) {
+            val pt = frame.points[i]
+            bb.put(pt.pointerId.coerceIn(0, 127).toByte())
+            bb.put(pt.action.coerceIn(0, 3).toByte())
+            bb.putFloat(pt.normX.coerceIn(0f, 1f))
+            bb.putFloat(pt.normY.coerceIn(0f, 1f))
+        }
+        return bb.array()
+    }
+
+    fun decodeMultiTouch(payload: ByteArray): MultiTouchFrame? {
+        if (payload.size < 9) return null
+        val bb = java.nio.ByteBuffer.wrap(payload)
+        val count = (bb.get().toInt() and 0xFF).coerceAtMost(10)
+        val ts = bb.long
+        if (payload.size < 9 + count * 10) return null
+        val list = ArrayList<TouchPoint>(count)
+        repeat(count) {
+            val id = bb.get().toInt() and 0xFF
+            val action = bb.get().toInt() and 0xFF
+            val x = bb.float.coerceIn(0f, 1f)
+            val y = bb.float.coerceIn(0f, 1f)
+            list.add(TouchPoint(id, action, x, y))
+        }
+        return MultiTouchFrame(list, ts)
     }
 
     fun telemetryToJson(t: DeviceTelemetry): JSONObject = JSONObject().apply {

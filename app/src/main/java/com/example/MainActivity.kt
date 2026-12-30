@@ -103,6 +103,7 @@ class MainActivity : ComponentActivity() {
                             NodeBMinimalScreen(
                                 status = nodeStatus,
                                 pointerEvents = viewModel.nodePointerEvents,
+                                multiTouchEvents = viewModel.nodeMultiTouchEvents,
                                 onRequestScreenCapture = {
                                     val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                                     mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
@@ -126,6 +127,7 @@ class MainActivity : ComponentActivity() {
                                 onReconnect = { viewModel.forceReconnect(dev.id) },
                                 onQualityChange = { cfg -> viewModel.sendQuality(dev.id, cfg) },
                                 onPointer = { evt -> viewModel.sendPointer(dev.id, evt) },
+                                onMultiTouch = { frame -> viewModel.sendMultiTouch(dev.id, frame) },
                                 onCommand = { cmd, arg -> viewModel.sendCommand(dev.id, cmd, arg) }
                             )
                         }

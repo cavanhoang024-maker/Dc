@@ -16,6 +16,7 @@ class HydroLinkApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.example.service.CrashWatchdog.installUncaughtHandler(this)
         preferences = AppPreferences(this)
         val db = AppDatabase.getInstance(this)
         repository = DeviceRepository(db.deviceDao())

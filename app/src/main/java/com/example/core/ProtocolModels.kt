@@ -173,6 +173,18 @@ data class PointerEventPacket(
     val timestampMs: Long = System.currentTimeMillis()
 )
 
+data class TouchPoint(
+    val pointerId: Int,
+    val action: Int, // 0 = DOWN, 1 = MOVE, 2 = UP, 3 = CANCEL
+    val normX: Float,
+    val normY: Float
+)
+
+data class MultiTouchFrame(
+    val points: List<TouchPoint>,
+    val clientTimestampMs: Long = System.currentTimeMillis()
+)
+
 object RemoteCommands {
     const val NAV_BACK = "NAV_BACK"
     const val NAV_HOME = "NAV_HOME"
@@ -212,6 +224,7 @@ object ProtocolConstants {
     const val PKT_CMD_ACK: Byte = 0x09
     const val PKT_POINTER: Byte = 0x0A
     const val PKT_QUALITY_CFG: Byte = 0x0B
+    const val PKT_MULTITOUCH: Byte = 0x0C
 
     const val MAX_PACKET_BYTES: Int = 8 * 1024 * 1024 // 8 MB safety cap
 }
