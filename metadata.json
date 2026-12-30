@@ -1,0 +1,6 @@
+{
+  "name": "HydroLink",
+  "description": "Điều khiển và quản lý đa thiết bị siêu nhẹ, độ trễ thấp, Full HD linh hoạt, ổn định 24/7 với giao diện kính nước.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

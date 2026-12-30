@@ -1,0 +1,88 @@
+name: Build & Publish HydroLink APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Bump versionCode for CI build
+        id: ver
+        run: |
+          VC=${{ github.run_number }}
+          VN="1.0.${{ github.run_number }}"
+          sed -i "s/versionCode = .*/versionCode = ${VC}/" app/build.gradle.kts
+          sed -i "s/versionName = .*/versionName = \"${VN}\"/" app/build.gradle.kts
+          echo "code=${VC}" >> "$GITHUB_OUTPUT"
+          echo "name=${VN}" >> "$GITHUB_OUTPUT"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Build APK
+        run: |
+          if [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > my-upload-key.jks
+            KEYSTORE_PATH="$(pwd)/my-upload-key.jks" \
+            STORE_PASSWORD="${{ secrets.STORE_PASSWORD }}" \
+            KEY_PASSWORD="${{ secrets.KEY_PASSWORD }}" \
+            ./gradlew :app:assembleRelease
+            APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          else
+            ./gradlew :app:assembleDebug
+            APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          TARGET_APK="hydrolink-v${{ steps.ver.outputs.name }}.apk"
+          cp "$APK_PATH" "$TARGET_APK"
+          SHA256=$(sha256sum "$TARGET_APK" | awk '{print $1}')
+          echo "apk=${TARGET_APK}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+        id: build
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.name }}
+          name: HydroLink v${{ steps.ver.outputs.name }}
+          files: ${{ steps.build.outputs.apk }}
+          body: "Bản phát hành tự động HydroLink v${{ steps.ver.outputs.name }} (versionCode ${{ steps.ver.outputs.code }})."
+
+      - name: Update version.json manifest
+        run: |
+          REPO="${{ github.repository }}"
+          TAG="v${{ steps.ver.outputs.name }}"
+          APK="${{ steps.build.outputs.apk }}"
+          DL_URL="https://github.com/${REPO}/releases/download/${TAG}/${APK}"
+          cat > version.json <<EOF
+          {
+            "versionCode": ${{ steps.ver.outputs.code }},
+            "versionName": "${{ steps.ver.outputs.name }}",
+            "downloadUrl": "${DL_URL}",
+            "releaseNotes": "Bản cập nhật tự động từ GitHub Actions (${TAG}).",
+            "sha256": "${{ steps.build.outputs.sha256 }}",
+            "mandatory": true
+          }
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add version.json
+          git commit -m "chore: update version.json to ${TAG} [skip ci]" || exit 0
+          git push

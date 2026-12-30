@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">HydroLink</string>
+    <string name="notif_channel_name">Giữ kết nối 24/7</string>
+    <string name="notif_channel_desc">Duy trì kênh điều khiển và giám sát ổn định cho chế độ Máy B</string>
+    <string name="notif_node_running_title">HydroLink B đang bảo vệ 24/7</string>
+    <string name="notif_node_running_text">Đang chờ lệnh từ máy chính A trên cổng %1$d</string>
+    <string name="notif_node_connected_text">Đã kết nối bảo mật với Máy A • %1$s</string>
+    <string name="notif_stream_channel_name">Truyền màn hình HD</string>
+    <string name="notif_stream_channel_desc">Phát luồng màn hình độ trễ thấp sang Máy A</string>
+    <string name="notif_stream_active_title">Đang truyền hình Full HD</string>
+    <string name="notif_stream_active_text">Máy A đang giám sát (%1$s • %2$d FPS)</string>
+</resources>
