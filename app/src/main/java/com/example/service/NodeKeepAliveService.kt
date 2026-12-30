@@ -67,10 +67,16 @@ class NodeKeepAliveService : Service() {
     @Volatile private var currentPin: String = ""
     @Volatile private var currentName: String = ""
     @Volatile private var currentPort: Int = ProtocolConstants.DEFAULT_PORT
+    @Volatile private var currentRoomCode: String = ""
+    @Volatile private var activeRelayClient: com.example.core.MqttRelayClient? = null
+    @Volatile private var relayCrypto: com.example.core.SessionCrypto? = null
+    @Volatile private var relayMasterActive: Boolean = false
+    @Volatile private var relayTopicB2A: String = ""
     private var unregisterNetwork: (() -> Unit)? = null
 
     private val activeClients = CopyOnWriteArrayList<ClientSession>()
     private var serverJob: Job? = null
+    private var relayJob: Job? = null
     private var discoveryJob: Job? = null
     private var telemetryJob: Job? = null
     private var frameJob: Job? = null
@@ -116,6 +122,7 @@ class NodeKeepAliveService : Service() {
             currentPin = intent?.getStringExtra(EXTRA_PIN) ?: prefs.nodePin
             currentName = intent?.getStringExtra(EXTRA_NAME) ?: prefs.nodeName
             currentPort = intent?.getIntExtra(EXTRA_PORT, prefs.nodePort) ?: prefs.nodePort
+            currentRoomCode = prefs.cloudRoomCode
 
             val sec = com.example.core.SecurityGuard.inspect(this@NodeKeepAliveService)
             NodeRuntimeState.updateStatus {
@@ -125,6 +132,7 @@ class NodeKeepAliveService : Service() {
                     localIp = NetworkUtils.getLocalIpv4(),
                     nodeName = currentName,
                     pairingPin = currentPin,
+                    cloudRoomCode = currentRoomCode,
                     keepScreenOn = prefs.keepScreenOnNodeB,
                     securitySummary = sec.summaryVi
                 )
@@ -142,6 +150,9 @@ class NodeKeepAliveService : Service() {
         if (serverJob?.isActive != true) {
             serverJob = serviceScope.launch { runTcpServerWatchdog() }
         }
+        if (relayJob?.isActive != true) {
+            relayJob = serviceScope.launch { runCloudRelayWatchdog() }
+        }
         if (discoveryJob?.isActive != true) {
             discoveryJob = serviceScope.launch { runUdpDiscoveryResponder() }
         }
@@ -153,6 +164,204 @@ class NodeKeepAliveService : Service() {
         }
         if (autoUpdateJob?.isActive != true) {
             autoUpdateJob = serviceScope.launch { runAutoUpdateWatchdog() }
+        }
+    }
+
+    private suspend fun runCloudRelayWatchdog() {
+        val brokers = com.example.core.CloudRelayConfig.DEFAULT_BROKERS
+        var brokerIdx = 0
+        while (serviceScope.isActive && !remoteShutdownRequested) {
+            val room = currentRoomCode
+            val pin = currentPin
+            if (room.length < 4 || pin.length != 6) {
+                delay(1500L)
+                continue
+            }
+
+            val broker = brokers[brokerIdx % brokers.size]
+            val topicIn = com.example.core.CloudRelayConfig.topicA2B(room, pin)
+            val topicOut = com.example.core.CloudRelayConfig.topicB2A(room, pin)
+            relayTopicB2A = topicOut
+
+            val client = com.example.core.MqttRelayClient(
+                host = broker.host,
+                port = broker.port,
+                clientId = com.example.core.MqttRelayClient.generateClientId("hlkb"),
+                useTls = true,
+                keepAliveSec = 20
+            )
+            var keepAliveJob: Job? = null
+            try {
+                client.connect(subscribeTopic = topicIn, connectTimeoutMs = 5500, readTimeoutMs = 26_000)
+                activeRelayClient = client
+                NodeRuntimeState.updateStatus {
+                    it.copy(
+                        cloudRelayConnected = true,
+                        cloudRelayBroker = broker.label,
+                        lastCommandNote = "Cloud Relay sẵn sàng (${broker.label}) • Mã: $room"
+                    )
+                }
+
+                keepAliveJob = serviceScope.launch {
+                    while (isActive && client.isConnected && !remoteShutdownRequested) {
+                        delay(11_000L)
+                        try {
+                            client.ping()
+                        } catch (_: Exception) {
+                            break
+                        }
+                    }
+                }
+
+                while (serviceScope.isActive && client.isConnected && !remoteShutdownRequested) {
+                    val msg = client.readNextMessage() ?: break
+                    handleRelayPayload(client, topicOut, msg.payload)
+                }
+            } catch (e: Exception) {
+                brokerIdx++
+                NodeRuntimeState.updateStatus {
+                    it.copy(
+                        cloudRelayConnected = false,
+                        cloudRelayBroker = "",
+                        lastCommandNote = "Đang chuyển Cloud Relay (${e.message ?: "mạng gián đoạn"})…"
+                    )
+                }
+            } finally {
+                keepAliveJob?.cancel()
+                if (activeRelayClient === client) {
+                    activeRelayClient = null
+                    relayMasterActive = false
+                    relayCrypto = null
+                }
+                try { client.close() } catch (_: Exception) {}
+            }
+
+            if (!remoteShutdownRequested) {
+                delay(1800L)
+            }
+        }
+    }
+
+    private suspend fun handleRelayPayload(
+        client: com.example.core.MqttRelayClient,
+        topicOut: String,
+        raw: ByteArray
+    ) {
+        if (raw.size < 5) return
+        val wireType = raw[0]
+
+        // Always accept fresh PKT_AUTH_REQ plaintext so reconnecting Master A establishes a fresh E2EE session
+        if (wireType == ProtocolConstants.PKT_AUTH_REQ) {
+            val authPacket = try {
+                com.example.core.CloudRelayConfig.unwrapWirePacket(raw, crypto = null)
+            } catch (_: Exception) {
+                return
+            }
+            val authJson = JSONObject(String(authPacket.payload, Charsets.UTF_8))
+            val pinHash = authJson.optString("pinHash", "")
+            val expectedHash = TokenSigner.hashPin(currentPin)
+            if (!TokenSigner.constantTimeEquals(pinHash, expectedHash)) {
+                client.publishWire(
+                    topicOut,
+                    ProtocolConstants.PKT_AUTH_ERR,
+                    JSONObject().put("reason", "Mã PIN ghép nối không chính xác").toString().toByteArray(Charsets.UTF_8),
+                    crypto = null
+                )
+                return
+            }
+            val masterName = authJson.optString("masterName", "Máy A")
+            val clientNonce = authJson.optString("clientNonce", "")
+            val serverNonce = com.example.core.SessionCrypto.generateNonceHex()
+            val key = com.example.core.SessionCrypto.deriveSessionKey(currentPin, clientNonce, serverNonce)
+            val newCrypto = com.example.core.SessionCrypto(key, isServer = true)
+            relayCrypto = newCrypto
+            relayMasterActive = true
+
+            val okJson = JSONObject().apply {
+                put("nodeName", currentName)
+                put("port", currentPort)
+                put("screenSharingActive", NodeRuntimeState.status.value.screenSharingActive)
+                put("quality", BinaryWireCodec.qualityToJson(NodeRuntimeState.status.value.qualityConfig))
+                put("serverNonce", serverNonce)
+                put("cipher", "AES-256-GCM")
+                put("transport", "cloud")
+            }
+            client.publishWire(
+                topicOut,
+                ProtocolConstants.PKT_AUTH_OK,
+                okJson.toString().toByteArray(Charsets.UTF_8),
+                crypto = null
+            )
+
+            // Push initial telemetry right away over encrypted Cloud Relay
+            val telBytes = BinaryWireCodec.telemetryToJson(NodeRuntimeState.status.value.lastTelemetry)
+                .toString().toByteArray(Charsets.UTF_8)
+            client.publishWire(topicOut, ProtocolConstants.PKT_TELEMETRY, telBytes, newCrypto)
+            refreshConnectedStatus("Cloud TLS AES-256 • Kết nối với $masterName")
+            return
+        }
+
+        val crypto = relayCrypto ?: return
+        val packet = try {
+            com.example.core.CloudRelayConfig.unwrapWirePacket(raw, crypto)
+        } catch (_: Exception) {
+            return
+        }
+
+        when (packet.type) {
+            ProtocolConstants.PKT_PING -> {
+                client.publishWire(topicOut, ProtocolConstants.PKT_PONG, packet.payload, crypto)
+            }
+
+            ProtocolConstants.PKT_QUALITY_CFG -> {
+                val cfg = BinaryWireCodec.qualityFromJson(JSONObject(String(packet.payload, Charsets.UTF_8)))
+                NodeRuntimeState.updateStatus {
+                    it.copy(
+                        qualityConfig = cfg,
+                        gameSafeModeActive = false,
+                        lastCommandNote = "Đã áp dụng ${cfg.resolutionBadge} • ${cfg.targetFps} FPS • Q${cfg.jpegQuality}"
+                    )
+                }
+                val ack = JSONObject()
+                    .put("cmd", "QUALITY_CFG")
+                    .put("ok", true)
+                    .put("message", "Đã đổi cấu hình ${cfg.resolutionBadge}/${cfg.targetFps}fps")
+                    .toString().toByteArray(Charsets.UTF_8)
+                client.publishWire(topicOut, ProtocolConstants.PKT_CMD_ACK, ack, crypto)
+            }
+
+            ProtocolConstants.PKT_POINTER -> {
+                val j = JSONObject(String(packet.payload, Charsets.UTF_8))
+                val event = PointerEventPacket(
+                    action = j.optInt("action", 3),
+                    normX = j.optDouble("x", 0.5).toFloat().coerceIn(0f, 1f),
+                    normY = j.optDouble("y", 0.5).toFloat().coerceIn(0f, 1f)
+                )
+                lastFrameNote = "${(event.normX * 100).toInt()}%, ${(event.normY * 100).toInt()}%"
+                NodeRuntimeState.emitPointer(event)
+                NodeRuntimeState.updateStatus { it.copy(lastPointerNote = lastFrameNote) }
+            }
+
+            ProtocolConstants.PKT_MULTITOUCH -> {
+                val frame = BinaryWireCodec.decodeMultiTouch(packet.payload)
+                if (frame != null) {
+                    NodeRuntimeState.emitMultiTouch(frame)
+                    val activeCount = frame.points.count { it.action == 0 || it.action == 1 }
+                    lastFrameNote = if (activeCount > 0) "$activeCount ngón" else "0 ngón"
+                    NodeRuntimeState.updateStatus {
+                        it.copy(activeTouchCount = activeCount, lastPointerNote = lastFrameNote)
+                    }
+                }
+            }
+
+            ProtocolConstants.PKT_COMMAND -> {
+                val j = JSONObject(String(packet.payload, Charsets.UTF_8))
+                val cmd = j.optString("cmd", "")
+                val arg = j.optString("arg", "")
+                val pinVerify = j.optString("pinHash", "")
+                val ack = executeAuthorizedCommand(cmd, arg, pinVerify)
+                client.publishWire(topicOut, ProtocolConstants.PKT_CMD_ACK, ack.toString().toByteArray(Charsets.UTF_8), crypto)
+            }
         }
     }
 
@@ -685,20 +894,30 @@ class NodeKeepAliveService : Service() {
                 activeMasters = activeClients.size,
                 lastPointerNote = lastFrameNote
             )
+            val totalMasters = activeClients.size + if (relayMasterActive) 1 else 0
             NodeRuntimeState.updateStatus {
                 it.copy(
                     uptimeSeconds = uptime,
                     localIp = t.localIp,
-                    connectedMasters = activeClients.size,
-                    activeMasterIps = activeClients.map { c -> c.remoteIp }.distinct(),
-                    lastTelemetry = t
+                    connectedMasters = totalMasters,
+                    activeMasterIps = activeClients.map { c -> c.remoteIp }.distinct() +
+                        if (relayMasterActive) listOf("Cloud TLS") else emptyList(),
+                    lastTelemetry = t.copy(activeMasters = totalMasters)
                 )
             }
-            if (activeClients.isNotEmpty()) {
-                val json = BinaryWireCodec.telemetryToJson(t).toString().toByteArray(Charsets.UTF_8)
+            if (activeClients.isNotEmpty() || (relayMasterActive && activeRelayClient != null)) {
+                val json = BinaryWireCodec.telemetryToJson(t.copy(activeMasters = totalMasters)).toString().toByteArray(Charsets.UTF_8)
                 for (session in activeClients) {
                     try {
                         BinaryWireCodec.writePacket(session.out, ProtocolConstants.PKT_TELEMETRY, json, session.crypto)
+                    } catch (_: Exception) {
+                    }
+                }
+                val relay = activeRelayClient
+                val rCrypto = relayCrypto
+                if (relayMasterActive && relay != null && rCrypto != null && relay.isConnected) {
+                    try {
+                        relay.publishWire(relayTopicB2A, ProtocolConstants.PKT_TELEMETRY, json, rCrypto)
                     } catch (_: Exception) {
                     }
                 }
@@ -709,7 +928,10 @@ class NodeKeepAliveService : Service() {
 
     private suspend fun runFrameBroadcastLoop() {
         NodeRuntimeState.frames.collectLatest { frame ->
-            if (activeClients.isEmpty()) return@collectLatest
+            val relay = activeRelayClient
+            val rCrypto = relayCrypto
+            val hasRelay = relayMasterActive && relay?.isConnected == true && rCrypto != null
+            if (activeClients.isEmpty() && !hasRelay) return@collectLatest
             val payload = ByteBuffer.allocate(16 + frame.jpegBytes.size).apply {
                 putInt(frame.width)
                 putInt(frame.height)
@@ -721,6 +943,12 @@ class NodeKeepAliveService : Service() {
                     BinaryWireCodec.writePacket(session.out, ProtocolConstants.PKT_FRAME, payload, session.crypto)
                 } catch (_: Exception) {
                     // Dead socket will be cleaned up by its reader loop
+                }
+            }
+            if (hasRelay && payload.size <= com.example.core.CloudRelayConfig.MAX_RELAY_FRAME_BYTES) {
+                try {
+                    relay?.publishWire(relayTopicB2A, ProtocolConstants.PKT_FRAME, payload, rCrypto)
+                } catch (_: Exception) {
                 }
             }
         }
@@ -735,10 +963,12 @@ class NodeKeepAliveService : Service() {
     }
 
     private fun refreshConnectedStatus(note: String) {
-        val ips = activeClients.map { it.remoteIp }.distinct()
+        val total = activeClients.size + if (relayMasterActive) 1 else 0
+        val ips = activeClients.map { it.remoteIp }.distinct() +
+            if (relayMasterActive) listOf("Cloud TLS") else emptyList()
         NodeRuntimeState.updateStatus {
             it.copy(
-                connectedMasters = activeClients.size,
+                connectedMasters = total,
                 activeMasterIps = ips,
                 lastCommandNote = note
             )
@@ -876,13 +1106,17 @@ class NodeKeepAliveService : Service() {
         CrashWatchdog.cancelWatchdog(applicationContext)
         activeClients.forEach { try { it.socket.close() } catch (_: Exception) {} }
         activeClients.clear()
+        relayMasterActive = false
+        try { activeRelayClient?.close() } catch (_: Exception) {}
+        activeRelayClient = null
         try { serverSocket?.close() } catch (_: Exception) {}
         try { discoverySocket?.close() } catch (_: Exception) {}
         NodeRuntimeState.updateStatus {
             it.copy(
                 serviceRunning = false,
                 connectedMasters = 0,
-                activeMasterIps = emptyList()
+                activeMasterIps = emptyList(),
+                cloudRelayConnected = false
             )
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -893,12 +1127,15 @@ class NodeKeepAliveService : Service() {
         unregisterNetwork?.invoke()
         activeClients.forEach { try { it.socket.close() } catch (_: Exception) {} }
         activeClients.clear()
+        relayMasterActive = false
+        try { activeRelayClient?.close() } catch (_: Exception) {}
+        activeRelayClient = null
         try { serverSocket?.close() } catch (_: Exception) {}
         try { discoverySocket?.close() } catch (_: Exception) {}
         releaseLocks()
         serviceScope.cancel()
         NodeRuntimeState.updateStatus {
-            it.copy(serviceRunning = false, connectedMasters = 0, activeMasterIps = emptyList())
+            it.copy(serviceRunning = false, connectedMasters = 0, activeMasterIps = emptyList(), cloudRelayConnected = false)
         }
         super.onDestroy()
     }

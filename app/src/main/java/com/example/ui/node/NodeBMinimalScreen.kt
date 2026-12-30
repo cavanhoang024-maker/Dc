@@ -44,10 +44,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -165,30 +169,38 @@ fun NodeBMinimalScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            val now = System.currentTimeMillis()
-            echoes.removeAll { now - it.createdAt > 700L }
-            val staleKeys = remoteFingers.filter { now - it.value.lastSeenMs > 2500L }.keys.toList()
-            staleKeys.forEach { remoteFingers.remove(it) }
-            delay(120L)
+    var echoNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(echoes.isNotEmpty(), remoteFingers.isNotEmpty()) {
+        while (echoes.isNotEmpty() || remoteFingers.isNotEmpty()) {
+            withFrameMillis {
+                val now = System.currentTimeMillis()
+                echoNowMs = now
+                echoes.removeAll { now - it.createdAt > 560L }
+                val staleKeys = remoteFingers.filter { now - it.value.lastSeenMs > 2500L }.keys.toList()
+                staleKeys.forEach { remoteFingers.remove(it) }
+            }
         }
     }
 
     val isConnected = status.connectedMasters > 0
     val accent = if (isConnected) EmeraldOnline else AmberReconnect
-    val pairCode = "${status.localIp}:${status.listenPort}@${status.pairingPin}"
+    val cloudPairCode = com.example.core.CloudRelayConfig.formatPairCode(
+        status.cloudRoomCode.ifBlank { "------" },
+        status.pairingPin
+    )
+    val lanPairCode = "${status.localIp}:${status.listenPort}@${status.pairingPin}"
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(DeepOceanBg)
     ) {
-        // Real-time visual echo of 10-finger binary multi-touch packets sent by Master A
+        // Real-time smooth 60/120Hz visual echo of 10-finger binary multi-touch packets sent by Master A
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val now = System.currentTimeMillis()
+            val now = echoNowMs
             echoes.forEach { e ->
-                val p = ((now - e.createdAt) / 700f).coerceIn(0f, 1f)
+                val p = ((now - e.createdAt) / 560f).coerceIn(0f, 1f)
                 val color = RemoteFingerPalette[e.pointerId.mod(RemoteFingerPalette.size)]
                 val cx = e.normX * size.width
                 val cy = e.normY * size.height
@@ -283,31 +295,52 @@ fun NodeBMinimalScreen(
                     }
                 }
 
-                // Pair Code Box
+                // Primary Cloud Relay TLS Pair Code Box (works over 4G/5G/Cloud Phone/Wi-Fi)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(DeepOceanBg, RoundedCornerShape(14.dp))
-                        .border(0.8.dp, LiquidCyan.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                        .border(1.dp, LiquidCyan.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
                         .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("Mã ghép nối nhanh (nhập trên Máy A)", style = MaterialTheme.typography.labelSmall, color = TextMuted)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(
-                            text = pairCode,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = LiquidCyan,
-                            fontWeight = FontWeight.Bold
+                        Text("Mã Cloud Relay (4G / Cloud Phone)", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        GlassPillBadge(
+                            text = if (status.cloudRelayConnected) {
+                                "Cloud TLS • ${status.cloudRelayBroker.ifBlank { "Online" }}"
+                            } else {
+                                "Đang nối Cloud Relay…"
+                            },
+                            accent = if (status.cloudRelayConnected) EmeraldOnline else AmberReconnect
                         )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = cloudPairCode,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = LiquidCyan,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "LAN phụ: $lanPairCode",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
+                            )
+                        }
                         OutlinedButton(
                             onClick = {
-                                clipboard.setText(AnnotatedString(pairCode))
-                                scope.launch { snackbar.showSnackbar("Đã sao chép $pairCode") }
+                                clipboard.setText(AnnotatedString(cloudPairCode))
+                                scope.launch { snackbar.showSnackbar("Đã sao chép $cloudPairCode") }
                             },
                             modifier = Modifier.testTag("copy_pair_code_button")
                         ) {

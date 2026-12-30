@@ -160,12 +160,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cleanHost = host.trim()
         val cleanPin = pin.filter { it.isDigit() }.take(6)
         if (cleanHost.isBlank() || cleanPin.length != 6) {
-            showBanner("Vui lòng nhập IP/Host hợp lệ và mã PIN gồm 6 chữ số")
+            showBanner("Vui lòng nhập Mã Cloud / IP hợp lệ và mã PIN gồm 6 chữ số")
             return
         }
+        val displayAddr = com.example.core.CloudRelayConfig.displayAddress(cleanHost, port.coerceIn(1024, 65535))
         viewModelScope.launch {
             val entity = DeviceEntity(
-                name = name.trim().ifBlank { cleanHost },
+                name = name.trim().ifBlank { displayAddr },
                 host = cleanHost,
                 port = port.coerceIn(1024, 65535),
                 pin = cleanPin,
@@ -173,7 +174,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 qualityPresetId = userPrefs.value.defaultQualityPresetId
             )
             repo.addDevice(entity)
-            repo.log(entity.name, "NET", "Đã thêm thiết bị B ($cleanHost:${entity.port})")
+            repo.log(entity.name, "NET", "Đã thêm thiết bị B ($displayAddr)")
             showBanner("Đã thêm ${entity.name} — đang kết nối…")
         }
     }

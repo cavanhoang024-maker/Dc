@@ -54,8 +54,20 @@ jobs:
         id: ver
         run: |
           set -e
-          VC=$((1 + ${{ github.run_number }}))
-          VN="1.0.${{ github.run_number }}"
+          BASE_VC=$(grep -oE 'versionCode = [0-9]+' app/build.gradle.kts | head -n1 | awk '{print $3}')
+          BASE_VN=$(grep -oE 'versionName = "[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)"/\1/')
+          BASE_VC=${BASE_VC:-7}
+          BASE_VN=${BASE_VN:-1.0.6}
+          RUN_VC=$((6 + ${{ github.run_number }}))
+          if [ "$RUN_VC" -gt "$BASE_VC" ]; then
+            VC="$RUN_VC"
+          else
+            VC="$BASE_VC"
+          fi
+          VN="$BASE_VN"
+          if [ "$RUN_VC" -gt "$BASE_VC" ]; then
+            VN="1.0.$((5 + ${{ github.run_number }}))"
+          fi
           sed -i -E "s/^([[:space:]]*)versionCode = .*/\1versionCode = ${VC}/" app/build.gradle.kts
           sed -i -E "s/^([[:space:]]*)versionName = .*/\1versionName = \"${VN}\"/" app/build.gradle.kts
           echo "code=${VC}" >> "$GITHUB_OUTPUT"

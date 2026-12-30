@@ -45,7 +45,10 @@ data class NodeStatusSnapshot(
     val updateStageNote: String = "",
     val activeTouchCount: Int = 0,
     val gameSafeModeActive: Boolean = false,
-    val securitySummary: String = "AES-256-GCM • Chống phát lại • A > B"
+    val securitySummary: String = "AES-256-GCM • Chống phát lại • A > B",
+    val cloudRoomCode: String = "",
+    val cloudRelayConnected: Boolean = false,
+    val cloudRelayBroker: String = ""
 )
 
 /**

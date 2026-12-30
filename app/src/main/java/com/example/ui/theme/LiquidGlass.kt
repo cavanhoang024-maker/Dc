@@ -7,6 +7,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -27,11 +28,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.R
 
 /**
@@ -44,20 +43,14 @@ fun LiquidGlassBackdrop(
     intensity: Float = 0.92f,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val previewPainter = if (LocalInspectionMode.current) {
-        painterResource(R.drawable.img_liquid_backdrop)
-    } else null
-
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(DeepOceanBg)
     ) {
-        AsyncImage(
-            model = R.drawable.img_liquid_backdrop,
+        Image(
+            painter = painterResource(R.drawable.img_liquid_backdrop),
             contentDescription = null,
-            placeholder = previewPainter,
-            error = previewPainter,
             contentScale = ContentScale.Crop,
             alpha = intensity,
             modifier = Modifier.fillMaxSize()
@@ -197,16 +190,19 @@ fun GlassStatusDot(
     pulsing: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val transition = rememberInfiniteTransition(label = "pulse")
-    val pulse by transition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1100, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulseAlpha"
-    )
+    val pulse = if (pulsing) {
+        val transition = rememberInfiniteTransition(label = "pulse")
+        val anim by transition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1100, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "pulseAlpha"
+        )
+        anim
+    } else 0f
     Canvas(modifier = modifier) {
         val r = size.minDimension / 2f
         if (pulsing) {

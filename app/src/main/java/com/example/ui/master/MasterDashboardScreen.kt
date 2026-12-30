@@ -1,6 +1,7 @@
 package com.example.ui.master
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -99,13 +100,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.BuildConfig
 import com.example.R
 import com.example.core.AutoUpdateEngine
@@ -548,10 +547,6 @@ private fun EmptyFleetCard(
     onScanLan: () -> Unit,
     onAddSelfLoopback: () -> Unit
 ) {
-    val previewPainter = if (LocalInspectionMode.current) {
-        painterResource(R.drawable.img_empty_fleet)
-    } else null
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -560,11 +555,9 @@ private fun EmptyFleetCard(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        AsyncImage(
-            model = R.drawable.img_empty_fleet,
+        Image(
+            painter = painterResource(R.drawable.img_empty_fleet),
             contentDescription = "Chưa có thiết bị B",
-            placeholder = previewPainter,
-            error = previewPainter,
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxWidth()
@@ -674,7 +667,7 @@ private fun DeviceFleetCard(
                     }
                 }
                 Text(
-                    text = "${device.host}:${device.port} • ${device.groupTag}",
+                    text = "${com.example.core.CloudRelayConfig.displayAddress(device.host, device.port)} • ${device.groupTag}",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
@@ -701,6 +694,10 @@ private fun DeviceFleetCard(
             MetricChip(
                 text = "${state.activeQuality.resolutionBadge} • ${if (state.actualFps > 0) state.actualFps else state.activeQuality.targetFps}fps",
                 accent = LiquidCyan
+            )
+            MetricChip(
+                text = if (com.example.core.CloudRelayConfig.isCloudHost(device.host)) "Cloud TLS" else "LAN TCP",
+                accent = if (com.example.core.CloudRelayConfig.isCloudHost(device.host)) EmeraldOnline else LiquidCyan
             )
             if (state.encrypted) {
                 MetricChip(
@@ -878,7 +875,7 @@ private fun BatchSyncTabContent(
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(d.name, style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
-                            Text("${d.host}:${d.port} • ${d.groupTag}", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                            Text("${com.example.core.CloudRelayConfig.displayAddress(d.host, d.port)} • ${d.groupTag}", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                         }
                     }
                 }

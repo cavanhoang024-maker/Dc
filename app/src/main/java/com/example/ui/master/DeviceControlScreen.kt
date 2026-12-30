@@ -69,11 +69,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -181,11 +183,15 @@ fun DeviceControlScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            val now = System.currentTimeMillis()
-            ripples.removeAll { now - it.createdAt > 650L }
-            delay(120L)
+    var rippleNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(ripples.isNotEmpty(), activeFingers.isNotEmpty()) {
+        while (ripples.isNotEmpty() || activeFingers.isNotEmpty()) {
+            withFrameMillis {
+                val now = System.currentTimeMillis()
+                rippleNowMs = now
+                ripples.removeAll { now - it.createdAt > 560L }
+            }
         }
     }
 
@@ -317,8 +323,8 @@ fun DeviceControlScreen(
                     Text(
                         text = when {
                             state.connectionState == ConnectionState.RECONNECTING -> "Đang tự kết nối lại (${state.nextRetryInSec}s)…"
-                            state.connectionState == ConnectionState.AUTH_FAILED -> "Sai mã PIN ghép nối"
-                            state.connectionState != ConnectionState.ONLINE -> "Đang thiết lập kênh TCP_NODELAY…"
+                            state.connectionState == ConnectionState.AUTH_FAILED -> "Sai mã PIN hoặc Mã Cloud"
+                            state.connectionState != ConnectionState.ONLINE -> "Đang thiết lập kênh ${state.transportLabel}…"
                             else -> "Đã kết nối • Đang chờ khung hình HD"
                         },
                         style = MaterialTheme.typography.titleMedium,
@@ -326,9 +332,9 @@ fun DeviceControlScreen(
                     )
                     Text(
                         text = if (state.connectionState == ConnectionState.ONLINE) {
-                            "Trên Máy B, chạm \"Bật chia sẻ màn hình HD\" để truyền Full HD trực tiếp không độ trễ. Các lệnh điều khiển, âm lượng, clipboard và telemetry vẫn đang hoạt động trực tuyến."
+                            "Trên Máy B, chạm \"Bật chia sẻ màn hình HD\" để truyền hình ảnh trực tiếp qua ${state.transportLabel}. Các lệnh điều khiển, đa ngón, âm lượng, clipboard và telemetry vẫn đang hoạt động trực tuyến."
                         } else {
-                            "${device.host}:${device.port} • ${state.lastError.ifBlank { "Đang giữ watchdog kết nối lại 24/7" }}"
+                            "${com.example.core.CloudRelayConfig.displayAddress(device.host, device.port)} • ${state.lastError.ifBlank { "Đang giữ watchdog kết nối lại 24/7" }}"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
@@ -346,17 +352,17 @@ fun DeviceControlScreen(
                 }
             }
 
-            // Multi-touch contact dots, numeric finger IDs & liquid ripple trails
+            // Multi-touch contact dots, numeric finger IDs & smooth 60/120Hz liquid ripple trails
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val now = System.currentTimeMillis()
+                val now = rippleNowMs
                 ripples.forEach { echo ->
-                    val progress = ((now - echo.createdAt) / 650f).coerceIn(0f, 1f)
+                    val progress = ((now - echo.createdAt) / 560f).coerceIn(0f, 1f)
                     val color = FingerPalette[echo.pointerId.mod(FingerPalette.size)]
                     val cx = echo.normX * size.width
                     val cy = echo.normY * size.height
                     drawCircle(
-                        color = color.copy(alpha = (1f - progress) * 0.75f),
-                        radius = 12f + progress * 52f,
+                        color = color.copy(alpha = (1f - progress) * 0.78f),
+                        radius = 12f + progress * 56f,
                         center = Offset(cx, cy),
                         style = Stroke(width = 3f)
                     )

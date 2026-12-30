@@ -1,8 +1,8 @@
 {
-  "versionCode": 5,
-  "versionName": "1.0.4",
-  "downloadUrl": "https://github.com/cavanhoang024-maker/Dc/releases/download/v1.0.4/hydrolink-v1.0.4.apk",
-  "releaseNotes": "Bản cập nhật tự động từ GitHub Actions (v1.0.4).",
-  "sha256": "5d448adac65646459212950cdd965caf2011b88d8c05d6513dbe5ec1b9c49113",
+  "versionCode": 7,
+  "versionName": "1.0.6",
+  "downloadUrl": "https://github.com/cavanhoang024-maker/Dc/releases/download/v1.0.6/hydrolink-v1.0.6.apk",
+  "releaseNotes": "HydroLink v1.0.6: Kết nối Cloud Relay TLS mới (chạy xuyên 4G/5G/Cloud Phone, không cần IP/mở cổng, mã hóa AES-256-GCM) + giữ chế độ LAN TCP.",
+  "sha256": "",
   "mandatory": true
 }
