@@ -1,8 +1,8 @@
 {
-  "versionCode": 4,
-  "versionName": "1.0.3",
-  "downloadUrl": "https://github.com/cavanhoang024-maker/Dc/releases/download/v1.0.3/hydrolink-v1.0.3.apk",
-  "releaseNotes": "Bản cập nhật tự động từ GitHub Actions (v1.0.3).",
-  "sha256": "586de15e7d86f2ffe0d40c2c599e31635abd06321b883b09254367e92f23822f",
+  "versionCode": 5,
+  "versionName": "1.0.4",
+  "downloadUrl": "https://github.com/cavanhoang024-maker/Dc/releases/download/v1.0.4/hydrolink-v1.0.4.apk",
+  "releaseNotes": "Bản cập nhật tự động từ GitHub Actions (v1.0.4).",
+  "sha256": "5d448adac65646459212950cdd965caf2011b88d8c05d6513dbe5ec1b9c49113",
   "mandatory": true
 }
