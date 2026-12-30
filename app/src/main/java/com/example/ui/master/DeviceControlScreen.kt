@@ -224,14 +224,16 @@ fun DeviceControlScreen(
                             val now = System.currentTimeMillis()
                             val points = ArrayList<TouchPoint>(event.changes.size.coerceAtMost(10))
 
+                            val pendingVisual = ArrayList<Triple<Long, Int, Triple<Int, Float, Float>>>(event.changes.size)
+
                             for (change in event.changes) {
                                 if (points.size >= 10) break
+                                if (!change.previousPressed && !change.pressed) continue
                                 val rawId = change.id.value
                                 val nx = (change.position.x / w).coerceIn(0f, 1f)
                                 val ny = (change.position.y / h).coerceIn(0f, 1f)
 
                                 val action = when {
-                                    event.type == PointerEventType.Press && !change.previousPressed && change.pressed -> 0
                                     !change.previousPressed && change.pressed -> 0
                                     change.previousPressed && !change.pressed -> 2
                                     !change.pressed -> 3
@@ -248,17 +250,9 @@ fun DeviceControlScreen(
                                 val slot = allocSlot(rawId)
                                 if (action == 0 || action == 1) {
                                     lastPos[rawId] = nx to ny
-                                    activeFingers[rawId] = ActiveFinger(slot = slot, normX = nx, normY = ny)
-                                    if (action == 0) {
-                                        ripples.add(RippleEcho(nx, ny, slot, now))
-                                    } else if (ripples.size < 24) {
-                                        ripples.add(RippleEcho(nx, ny, slot, now))
-                                    }
                                 } else {
                                     slotMap.remove(rawId)
                                     lastPos.remove(rawId)
-                                    activeFingers.remove(rawId)
-                                    ripples.add(RippleEcho(nx, ny, slot, now))
                                 }
 
                                 points.add(
@@ -269,10 +263,11 @@ fun DeviceControlScreen(
                                         normY = ny
                                     )
                                 )
+                                pendingVisual.add(Triple(rawId, slot, Triple(action, nx, ny)))
                                 change.consume()
                             }
 
-                            activeTouchCount = activeFingers.size
+                            // Send packet BEFORE touching Compose state for true 0-delay dispatch
                             if (points.isNotEmpty()) {
                                 onMultiTouch(
                                     MultiTouchFrame(
@@ -280,6 +275,19 @@ fun DeviceControlScreen(
                                         clientTimestampMs = now
                                     )
                                 )
+                                for ((rawId, slot, info) in pendingVisual) {
+                                    val (action, nx, ny) = info
+                                    if (action == 0 || action == 1) {
+                                        activeFingers[rawId] = ActiveFinger(slot = slot, normX = nx, normY = ny)
+                                        if (action == 0 || ripples.size < 18) {
+                                            ripples.add(RippleEcho(nx, ny, slot, now))
+                                        }
+                                    } else {
+                                        activeFingers.remove(rawId)
+                                        ripples.add(RippleEcho(nx, ny, slot, now))
+                                    }
+                                }
+                                activeTouchCount = activeFingers.size
                             }
                         }
                     }

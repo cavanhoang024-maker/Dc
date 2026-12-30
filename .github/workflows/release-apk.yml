@@ -70,6 +70,10 @@ jobs:
           set -e
           if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > my-upload-key.jks
+            if ! keytool -list -keystore my-upload-key.jks -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
+              echo "::error::RELEASE_KEYSTORE_BASE64 khong chua alias 'upload' hoac sai STORE_PASSWORD."
+              exit 1
+            fi
             echo "BUILD_MODE=release" >> "$GITHUB_ENV"
             echo "Using release upload keystore from GitHub Secrets."
           else

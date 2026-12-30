@@ -22,8 +22,8 @@ object BinaryWireCodec {
         payload: ByteArray,
         crypto: SessionCrypto? = null
     ) {
-        val wirePayload = if (crypto != null && payload.isNotEmpty()) crypto.encrypt(payload) else payload
         synchronized(out) {
+            val wirePayload = if (crypto != null && payload.isNotEmpty()) crypto.encrypt(payload) else payload
             out.writeInt(ProtocolConstants.MAGIC)
             out.writeByte(type.toInt())
             out.writeInt(wirePayload.size)

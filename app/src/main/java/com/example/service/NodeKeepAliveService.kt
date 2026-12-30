@@ -64,9 +64,9 @@ class NodeKeepAliveService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var startedAtMs: Long = 0L
-    private var currentPin: String = ""
-    private var currentName: String = ""
-    private var currentPort: Int = ProtocolConstants.DEFAULT_PORT
+    @Volatile private var currentPin: String = ""
+    @Volatile private var currentName: String = ""
+    @Volatile private var currentPort: Int = ProtocolConstants.DEFAULT_PORT
     private var unregisterNetwork: (() -> Unit)? = null
 
     private val activeClients = CopyOnWriteArrayList<ClientSession>()
@@ -252,10 +252,19 @@ class NodeKeepAliveService : Service() {
                     client.tcpNoDelay = true
                     client.keepAlive = true
                     client.soTimeout = 20_000
+                    try {
+                        client.trafficClass = 0x10 // IPTOS_LOWDELAY
+                        client.sendBufferSize = 256 * 1024
+                        client.receiveBufferSize = 128 * 1024
+                    } catch (_: Exception) {
+                    }
                     serviceScope.launch { handleClient(client) }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 if (!remoteShutdownRequested) {
+                    NodeRuntimeState.updateStatus {
+                        it.copy(lastCommandNote = "Đang mở lại cổng $currentPort (${e.message ?: "Lỗi socket"})…")
+                    }
                     delay(1200L)
                 }
             }
@@ -391,8 +400,14 @@ class NodeKeepAliveService : Service() {
                     }
                 }
             }
-        } catch (_: Exception) {
-            // Normal disconnect or network hiccup — Master A will auto-reconnect
+        } catch (e: Exception) {
+            val detail = when (e) {
+                is SecurityException -> "Lỗi bảo mật/Replay: ${e.message ?: "Sai gói mã hóa"}"
+                is java.io.EOFException -> "Máy A vừa đóng kết nối"
+                is java.net.SocketTimeoutException -> "Hết thời gian chờ tín hiệu từ Máy A"
+                else -> e.message?.takeIf { it.isNotBlank() } ?: "Gián đoạn mạng"
+            }
+            NodeRuntimeState.updateStatus { it.copy(lastCommandNote = "Ngắt phiên ($remoteIp): $detail") }
         } finally {
             session?.let { activeClients.remove(it) }
             try {

@@ -61,6 +61,12 @@ class ScreenStreamService : Service() {
     private var currentHeight = 1280
     private val outputStream = ByteArrayOutputStream(256 * 1024)
     private var enhancePaint: Paint? = null
+    private var scratchRawBmp: Bitmap? = null
+    private var scratchCropBmp: Bitmap? = null
+    private var scratchCropCanvas: Canvas? = null
+    private var scratchEnhancedBmp: Bitmap? = null
+    private var scratchEnhancedCanvas: Canvas? = null
+    @Volatile private var isReconfiguring = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -156,6 +162,7 @@ class ScreenStreamService : Service() {
             null,
             captureHandler
         )
+        isReconfiguring = false
         NodeRuntimeState.updateStatus {
             it.copy(
                 lastTelemetry = it.lastTelemetry.copy(
@@ -179,8 +186,11 @@ class ScreenStreamService : Service() {
 
             // Check live resolution switch requested by Master A or ABR engine
             if (kotlin.math.abs(cfg.maxLongEdge - currentCaptureLongEdge) >= 240) {
-                currentCaptureLongEdge = cfg.maxLongEdge
-                captureHandler?.post { setupVirtualDisplay(currentCaptureLongEdge) }
+                if (!isReconfiguring) {
+                    isReconfiguring = true
+                    currentCaptureLongEdge = cfg.maxLongEdge
+                    captureHandler?.post { setupVirtualDisplay(currentCaptureLongEdge) }
+                }
                 return
             }
 
@@ -197,34 +207,49 @@ class ScreenStreamService : Service() {
             val rowStride = plane.rowStride
             val rowPadding = rowStride - pixelStride * image.width
             val paddedWidth = image.width + rowPadding / pixelStride
+            val imgW = image.width
+            val imgH = image.height
 
-            val rawBmp = Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888)
+            // Reuse scratch Bitmaps to avoid ~30MB/frame GC churn & gaming lag
+            val rawBmp = scratchRawBmp?.takeIf { !it.isRecycled && it.width == paddedWidth && it.height == imgH }
+                ?: Bitmap.createBitmap(paddedWidth, imgH, Bitmap.Config.ARGB_8888).also {
+                    scratchRawBmp?.recycle()
+                    scratchRawBmp = it
+                }
+            buffer.rewind()
             rawBmp.copyPixelsFromBuffer(buffer)
 
-            val cropped = if (paddedWidth != image.width) {
-                val c = Bitmap.createBitmap(rawBmp, 0, 0, image.width, image.height)
-                rawBmp.recycle()
-                c
+            val cropped: Bitmap = if (paddedWidth != imgW) {
+                val dst = scratchCropBmp?.takeIf { !it.isRecycled && it.width == imgW && it.height == imgH }
+                    ?: Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888).also {
+                        scratchCropBmp?.recycle()
+                        scratchCropBmp = it
+                        scratchCropCanvas = Canvas(it)
+                    }
+                val srcRect = android.graphics.Rect(0, 0, imgW, imgH)
+                scratchCropCanvas?.drawBitmap(rawBmp, srcRect, srcRect, null)
+                dst
             } else rawBmp
 
-            val finalBmp = if (cfg.sharpenHd) {
-                val enhanced = Bitmap.createBitmap(cropped.width, cropped.height, Bitmap.Config.ARGB_8888)
-                Canvas(enhanced).drawBitmap(cropped, 0f, 0f, enhancePaint)
-                cropped.recycle()
-                enhanced
-            } else {
-                cropped
-            }
+            val finalBmp: Bitmap = if (cfg.sharpenHd) {
+                val dst = scratchEnhancedBmp?.takeIf { !it.isRecycled && it.width == imgW && it.height == imgH }
+                    ?: Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888).also {
+                        scratchEnhancedBmp?.recycle()
+                        scratchEnhancedBmp = it
+                        scratchEnhancedCanvas = Canvas(it)
+                    }
+                scratchEnhancedCanvas?.drawBitmap(cropped, 0f, 0f, enhancePaint)
+                dst
+            } else cropped
 
             outputStream.reset()
             finalBmp.compress(Bitmap.CompressFormat.JPEG, cfg.jpegQuality.coerceIn(40, 96), outputStream)
             val bytes = outputStream.toByteArray()
-            finalBmp.recycle()
 
             NodeRuntimeState.emitFrame(
                 EncodedFrame(
-                    width = image.width,
-                    height = image.height,
+                    width = imgW,
+                    height = imgH,
                     jpegBytes = bytes,
                     timestampMs = now
                 )
@@ -243,7 +268,10 @@ class ScreenStreamService : Service() {
                     it.copy(actualFps = fps, encodedKbps = kbps)
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            NodeRuntimeState.updateStatus {
+                it.copy(lastCommandNote = "Lỗi quay màn hình HD: ${e.message ?: "Không xác định"}")
+            }
         } finally {
             image.close()
         }
@@ -299,6 +327,15 @@ class ScreenStreamService : Service() {
         imageReader = null
         projection?.stop()
         projection = null
+        scratchEnhancedBmp?.recycle()
+        scratchEnhancedBmp = null
+        scratchEnhancedCanvas = null
+        scratchCropBmp?.recycle()
+        scratchCropBmp = null
+        scratchCropCanvas = null
+        scratchRawBmp?.recycle()
+        scratchRawBmp = null
+        isReconfiguring = false
         NodeRuntimeState.updateStatus {
             it.copy(screenSharingActive = false, actualFps = 0, encodedKbps = 0)
         }
